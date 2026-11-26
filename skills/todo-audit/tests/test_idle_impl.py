@@ -31,6 +31,12 @@ class _DB(unittest.TestCase):
         self.con = todo_store.connect(Path(self.tmp.name) / 't.sqlite')
         self.sess = Path(self.tmp.name) / 'sessions'
         self.sess.mkdir()
+        # 工作區根目錄指向空的暫存目錄：不讓真實 ~/WorkSpace/ws 的建立者紀錄（T-1138）滲進測試
+        self.ws_root = Path(self.tmp.name) / 'ws'
+        self.ws_root.mkdir()
+        orig_root = todo_coord.WS_ROOT
+        todo_coord.WS_ROOT = self.ws_root
+        self.addCleanup(setattr, todo_coord, 'WS_ROOT', orig_root)
         todo_coord.role_set(self.con, 'tradingbot #13', 'window')
         todo_coord.role_set(self.con, 'tradingbot #1', 'impl', reports_to='tradingbot #13')
         todo_coord.role_set(self.con, 'tradingbot #4', 'impl', reports_to='tradingbot #13')
@@ -226,6 +232,111 @@ class TestIdleImplReminder(_DB):
         key, _ = self._add('直接認領')
         todo_store.set_status(self.con, key, 'doing', by='tradingbot #1｜實作')
         self.assertEqual(todo_coord.unmapped_ws_claims(self.con), [])
+
+
+class TestWsOwnerSession(_DB):
+    """T-1138：tradingbot 的 session-ws.sh new 把建立者 session 名稱寫進工作區 .git/config 的
+    session-ws.owner-session；讀取端據此把 ws:<名稱> 認領對回 session。沒紀錄的舊工作區沿用「對不到」。"""
+
+    def _ws(self, name, owner=None):
+        import subprocess
+        p = self.ws_root / f'tradingbot-{name}'
+        subprocess.run(['git', 'init', '-q', str(p)], check=True)
+        if owner is not None:
+            subprocess.run(['git', '-C', str(p), 'config', 'session-ws.owner-session', owner], check=True)
+        return p
+
+    def _doing_ws(self, title, ws):
+        key, sid = self._add(title)
+        todo_store.set_status(self.con, key, 'doing', by=ws)
+        return sid
+
+    def test_reads_owner_short_name(self):
+        self._ws('dnrgkey', 'tradingbot #4｜實作｜←#13')
+        self.assertEqual(todo_coord.ws_owner_session(self.ws_root, 'dnrgkey'), 'tradingbot #4')
+        self.assertEqual(todo_coord.ws_owner_session(self.ws_root, 'dnrgkey', 'tradingbot'), 'tradingbot #4')
+
+    def test_no_record_or_missing_ws_returns_none(self):
+        self._ws('old')
+        self.assertIsNone(todo_coord.ws_owner_session(self.ws_root, 'old'))
+        self.assertIsNone(todo_coord.ws_owner_session(self.ws_root, 'gone'))
+        self.assertIsNone(todo_coord.ws_owner_session(self.ws_root, '../x'))
+
+    def test_ignores_global_config(self):
+        """--file 只讀工作區自己那份：全域設了同名 key 也不能讓沒紀錄的工作區被認成某 session。"""
+        import subprocess
+        self._ws('old')
+        home = Path(self.tmp.name) / 'home'
+        home.mkdir()
+        subprocess.run(['git', 'config', '--file', str(home / '.gitconfig'), 'session-ws.owner-session',
+                        'tradingbot #9'], check=True)
+        from unittest import mock
+        with mock.patch.dict(os.environ, {'HOME': str(home), 'GIT_CONFIG_GLOBAL': str(home / '.gitconfig')}):
+            self.assertEqual(subprocess.run(['git', 'config', '--global', '--get', 'session-ws.owner-session'],
+                                            capture_output=True, text=True).stdout.strip(), 'tradingbot #9')
+            self.assertIsNone(todo_coord.ws_owner_session(self.ws_root, 'old'))
+
+    def test_ws_claim_with_owner_suppresses_idle_and_not_unmapped(self):
+        self._ws('dnrgkey', 'tradingbot #4｜實作｜←#13')
+        self._doing_ws('換 key', 'ws:dnrgkey')
+        self._session('a', 'tradingbot #4｜實作', idle_min=600)
+        self.assertEqual(self._idle(), [])
+        self.assertEqual(todo_coord.unmapped_ws_claims(self.con), [])
+
+    def test_other_session_ws_owner_does_not_suppress(self):
+        self._ws('dnrgkey', 'tradingbot #1｜實作')
+        self._doing_ws('換 key', 'ws:dnrgkey')
+        self._session('a', 'tradingbot #4｜實作', idle_min=600)
+        self.assertEqual(self._idle(), [('tradingbot #4', 600)])
+        self.assertEqual(todo_coord.unmapped_ws_claims(self.con), [])
+
+    def test_mixed_old_and_new_workspaces(self):
+        """有紀錄的照常判斷，沒紀錄的舊工作區沿用「對不到」文案、只列它的編號。"""
+        self._ws('new', 'tradingbot #1｜實作')
+        self._ws('old')
+        s_new = self._doing_ws('新工作區', 'ws:new')
+        s_old = self._doing_ws('舊工作區', 'ws:old')
+        s_gone = self._doing_ws('工作區已刪', 'ws:gone')
+        self._session('a', 'tradingbot #4｜實作', idle_min=60)
+        self._session('b', 'tradingbot #1｜實作', idle_min=60)
+        self.assertEqual(self._idle(), [('tradingbot #4', 60)])
+        self.assertEqual(todo_coord.unmapped_ws_claims(self.con), sorted([s_old, s_gone], key=lambda x: int(x[2:])))
+        text = coord_guards.idle_impl_reminder(self.con, now=NOW, sessions_dir=self.sess).text
+        self.assertIn('tradingbot #4 閒置', text)
+        self.assertNotIn('tradingbot #1 閒置', text)
+        self.assertIn('另有 2 條 ws: 認領對不到 session', text)
+        self.assertNotIn(s_new, text)
+
+    def test_creator_without_role_stays_unmapped(self):
+        """建立時還是自動名（之後才改名）或角色表沒有的 session：不算對上，照舊列入「對不到」。"""
+        self._ws('auto', 'castiello-tsai-a5')
+        sid = self._doing_ws('自動名建立的', 'ws:auto')
+        self._session('a', 'tradingbot #4｜實作', idle_min=60)
+        self.assertEqual(todo_coord.unmapped_ws_claims(self.con), [sid])
+        self.assertIn('另有 1 條 ws: 認領對不到 session',
+                      coord_guards.idle_impl_reminder(self.con, now=NOW, sessions_dir=self.sess).text)
+
+    def test_owner_record_overrides_ws_creator(self):
+        """換手：建立者 #1、窗口 owner set 給 #4。現在的擁有者是 #4，#1 閒置要照常提醒。"""
+        self._ws('handover', 'tradingbot #1｜實作')
+        sid = self._doing_ws('換手的題', 'ws:handover')
+        todo_coord.owner_set(self.con, f'{sid} 換手的題', 'tradingbot #4')
+        self._session('a', 'tradingbot #4｜實作', idle_min=60)
+        self._session('b', 'tradingbot #1｜實作', idle_min=60)
+        self.assertEqual(self._idle(), [('tradingbot #1', 60)])
+
+    def test_explicit_ws_root_param(self):
+        other = Path(self.tmp.name) / 'other-ws'
+        other.mkdir()
+        import subprocess
+        subprocess.run(['git', 'init', '-q', str(other / 'tradingbot-x')], check=True)
+        subprocess.run(['git', '-C', str(other / 'tradingbot-x'), 'config', 'session-ws.owner-session',
+                        'tradingbot #4｜實作'], check=True)
+        sid = self._doing_ws('x', 'ws:x')
+        self._session('a', 'tradingbot #4｜實作', idle_min=60)
+        self.assertEqual(todo_coord.unmapped_ws_claims(self.con), [sid])
+        self.assertEqual(todo_coord.unmapped_ws_claims(self.con, other), [])
+        self.assertIsNone(coord_guards.idle_impl_reminder(self.con, now=NOW, sessions_dir=self.sess, ws_root=other))
 
 
 class TestWindowHookInjectsIdle(unittest.TestCase):

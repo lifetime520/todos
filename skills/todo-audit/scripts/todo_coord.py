@@ -665,29 +665,83 @@ def _doing_and_owned(con):
     return doing, owned
 
 
-def _doing_holders(con):
-    """登記了 doing 待辦的 session 短名：認領者就是 session 名稱，或題目擁有者紀錄的
-    待辦編號中有 doing 的。ws:<名稱> 認領只記工作區、不記 session，沒 owner set 就對不回來
-    （見 unmapped_ws_claims）。"""
+_WS_OWNER_KEY = 'session-ws.owner-session'
+
+
+def ws_owner_session(root, name, project=None):
+    """ws:<名稱> 工作區的建立者 session 短名；沒有紀錄（T-1138 之前建立的工作區、建立時不在
+    Claude Code session 底下）或讀不到都回 None。來源是 tradingbot 的 session-ws.sh new 寫進
+    工作區 .git/config 的 session-ws.owner-session（同一份身分的 .session-ws 會被 git clean 清掉，
+    不讀它）。--file 只讀這一份檔，不走 system/global cascade，也不跟 include（--file 預設不跟）。"""
+    p = _ws_path(Path(root), name, project)
+    if p is None:
+        return None
+    cfg = p / '.git' / 'config'
+    if not cfg.is_file():
+        return None
+    try:
+        r = subprocess.run(['git', 'config', '--file', str(cfg), '--get', _WS_OWNER_KEY],
+                           capture_output=True, text=True, encoding='utf-8', errors='replace',
+                           timeout=_GIT_TIMEOUT_S)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if r.returncode != 0:
+        return None
+    return short_name(r.stdout.strip()) or None
+
+
+def _ws_claim_owners(con, doing, covered, ws_root=None):
+    """{編號: 建立者 session 短名}：認領者是 ws:<名稱>、沒被 owner 紀錄涵蓋、工作區有建立者紀錄
+    （且該短名在角色表上）的 doing 待辦。owner 紀錄優先 —— 換手後窗口 owner set 的才是現在的擁有者，建立者不再算數。"""
+    root = Path(ws_root or WS_ROOT)
+    if not root.is_dir():
+        return {}
+    pp = project_path_of(con)
+    project = Path(pp).name if pp else None
+    out = {}
+    for sid, by in doing.items():
+        if sid in covered or not (by or '').startswith('ws:'):
+            continue
+        owner = ws_owner_session(root, by[3:], project)
+        # 只採用角色表上有的短名：建立當下 session 可能還是自動名（實測「castiello-tsai-a5」），
+        # 之後才 /rename 成「tradingbot #4」。對不上角色表的照舊算「對不到」，保留「先問清楚再派」的提示。
+        if owner and role_get(con, owner):
+            out[sid] = owner
+    return out
+
+
+def _covered(owned):
+    return set().union(*(ids for _, ids in owned)) if owned else set()
+
+
+def _doing_holders(con, ws_root=None):
+    """登記了 doing 待辦的 session 短名：認領者就是 session 名稱、題目擁有者紀錄的待辦編號中有
+    doing 的，或 ws:<名稱> 認領的工作區記有建立者（T-1138）。沒有建立者紀錄的舊工作區又沒
+    owner set 就對不回來（見 unmapped_ws_claims）。"""
     doing, owned = _doing_and_owned(con)
     holders = {short_name(by) for by in doing.values() if by and not by.startswith('ws:')}
     holders |= {owner for owner, ids in owned if ids & doing.keys()}
+    holders |= set(_ws_claim_owners(con, doing, _covered(owned), ws_root).values())
     return holders
 
 
-def unmapped_ws_claims(con):
-    """認領者是 ws:<名稱>、又沒有任何有效 owner 紀錄涵蓋的 doing 待辦編號（排序後）。
+def unmapped_ws_claims(con, ws_root=None):
+    """認領者是 ws:<名稱>、沒有有效 owner 紀錄涵蓋、工作區也沒記建立者的 doing 待辦編號（排序後）。
     這些條目在做，但查不出是哪個 session 在做：閒置判定只能說「未登記」，不能說「沒有」。
-    2026-11-26 tradingbot 實況：8 條 doing 認領者全是 ws:，owner 紀錄一條都對不上。"""
+    2026-11-26 tradingbot 實況：8 條 doing 認領者全是 ws:，owner 紀錄一條都對不上；
+    T-1138 起 session-ws.sh new 會記建立者，這份清單只剩之前建立的工作區。"""
     doing, owned = _doing_and_owned(con)
-    covered = set().union(*(ids for _, ids in owned)) if owned else set()
-    return sorted((sid for sid, by in doing.items() if (by or '').startswith('ws:') and sid not in covered),
+    covered = _covered(owned)
+    mapped = _ws_claim_owners(con, doing, covered, ws_root)
+    return sorted((sid for sid, by in doing.items()
+                   if (by or '').startswith('ws:') and sid not in covered and sid not in mapped),
                   key=lambda x: int(x[2:]))
 
 
-def idle_impl_sessions(con, sessions_dir=None, now=None, idle_min=IDLE_IMPL_MIN):
+def idle_impl_sessions(con, sessions_dir=None, now=None, idle_min=IDLE_IMPL_MIN, ws_root=None):
     """role=impl、status=idle 已超過 idle_min 分鐘、未登記 doing 待辦的存活 session
-    （登記＝認領者是它的名稱，或 owner 紀錄的編號中有 doing；ws: 認領對不回 session，不算）。
+    （登記＝認領者是它的名稱、owner 紀錄的編號中有 doing，或它建立的 ws: 工作區有 doing 認領；
+    沒記建立者的舊工作區對不回 session，不算）。
     status 由 Claude Code 寫入 ~/.claude/sessions/<pid>.json：busy＝回合進行中（含 subagent）、
     waiting＝等權限或輸入、idle＝回合結束、shell＝回合結束但背景 bash 仍在跑（多半是等 tester
     的輪詢，不算閒置）。statusUpdatedAt 只在寫入 status 時更新（毫秒 epoch），
@@ -706,7 +760,7 @@ def idle_impl_sessions(con, sessions_dir=None, now=None, idle_min=IDLE_IMPL_MIN)
         if mins < idle_min:
             continue
         if holders is None:
-            holders = _doing_holders(con)
+            holders = _doing_holders(con, ws_root)
         if name in holders:
             continue
         out.append({'name': name, 'title': s.get('name'), 'idle_min': mins})

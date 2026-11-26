@@ -120,10 +120,14 @@ DB 在 `~/.claude/todos/.audit/{project}.sqlite` —— 按專案隔離，且**�
   每 2 小時最多提醒一次。依據是 Claude Code 寫的 `~/.claude/sessions/<pid>.json`：`statusUpdatedAt` 只在寫入
   `status` 時更新，即進入目前狀態的時間；`shell`（回合結束但背景 bash 仍在跑，多半在等 tester）、`busy`、
   `waiting` 都不算閒置；pid 已不在或 `procStart` 與 `/proc/<pid>/stat` 第 22 欄對不上（pid 被重用）的檔案略過。
-  「登記」＝認領者就是該 session 名稱，或 `owner set` 登記給它的題目裡有 doing 待辦。`ws:<名稱>` 認領只記工作區、
-  不記 session（`.session-ws` 由 tradingbot 的 `session-ws.sh` 寫入），對不回是誰在做——所以文案只說「未登記」，
-  並附上「另有 N 條 ws: 認領對不到 session（編號）」：被列出的 session 可能正在做其中某條，先問清楚再派，
-  對上了就 `owner set` 登記。起因：3 個實作 session 同時待命 14.8 小時、#1 閒置 33.5 小時。
+  「登記」＝認領者就是該 session 名稱、`owner set` 登記給它的題目裡有 doing 待辦，或它建立的 `ws:<名稱>` 工作區
+  有 doing 認領。`ws:<名稱>` 認領本身不帶 session：T-1138 起 tradingbot 的 `session-ws.sh new` 把建立者 session 名稱
+  寫進工作區 `.git/config` 的 `session-ws.owner-session`（沿 ppid 鏈找 sessions json、核對 `procStart`；
+  `.session-ws` 會被 `git clean` 清掉，所以不讀它），讀取端用 `git config --file` 只讀那一份檔取值、取短名比對；短名不在角色表上（建立時還是自動名、之後才改名）就不算對上。
+  題目已有有效 `owner set` 紀錄時以 owner 紀錄為準（換手後建立者不再算）。沒有這筆紀錄的工作區（T-1138 之前建立、
+  或建立時不在 Claude Code session 底下）對不回是誰在做——所以文案仍只說「未登記」，並附上「另有 N 條 ws: 認領
+  對不到 session（編號）」：被列出的 session 可能正在做其中某條，先問清楚再派，對上了就 `owner set` 登記。
+  起因：3 個實作 session 同時待命 14.8 小時、#1 閒置 33.5 小時。
   節流時間在提醒**送出之後**才寫入（與收件匣標已讀同一筆提交）：hook 中途被 `timeout 5` 殺掉頂多重複提醒，
   不會被標成已提醒卻沒送到；可疑認領的 24 小時節流同此。提醒共用一個鬧鐘，預算為 `4.5 − 已耗時` 秒（剩不到 0.5 秒
   就不跑提醒、直接送收件匣），逾時就照送已取得的提醒與收件匣；記節流失敗也照樣標已讀；提醒的失敗、逾時、預算不足而跳過，各記一行（文字可區分）到 `~/.claude/logs/window-inbox.log`。

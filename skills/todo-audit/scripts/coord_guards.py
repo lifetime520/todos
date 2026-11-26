@@ -249,12 +249,12 @@ def _fmt_idle(mins):
     return f'{mins} 分鐘' if mins < 60 else f'{mins / 60:.1f} 小時'
 
 
-def idle_impl_reminder(con, now=None, sessions_dir=None):
+def idle_impl_reminder(con, now=None, sessions_dir=None, ws_root=None):
     import todo_coord
     from datetime import datetime, timedelta
     now = now or datetime.now()
     fmt = '%Y-%m-%dT%H:%M:%S'
-    idle = todo_coord.idle_impl_sessions(con, sessions_dir, now=now)
+    idle = todo_coord.idle_impl_sessions(con, sessions_dir, now=now, ws_root=ws_root)
     if not idle:
         return None
     cutoff = (now - timedelta(hours=IDLE_REMIND_HOURS)).strftime(fmt)
@@ -264,10 +264,11 @@ def idle_impl_reminder(con, now=None, sessions_dir=None):
     if not due:
         return None
     who = '、'.join(f'{r["name"]} 閒置 {_fmt_idle(r["idle_min"])}' for r in due)
-    # 「未登記」而非「名下沒有」：ws:<名稱> 認領只記工作區、不記 session（.session-ws 由
-    # tradingbot 的 session-ws.sh 寫，不在本 repo），沒 owner set 就對不回 session。
+    # 「未登記」而非「名下沒有」：ws:<名稱> 認領靠工作區 .git/config 的 session-ws.owner-session
+    # 對回建立者（tradingbot session-ws.sh new 寫入，T-1138）；之前建立的工作區沒有這筆紀錄，
+    # 沒 owner set 就對不回 session。
     text = f'⚠ 閒置產能：未登記 doing 的實作 session——{who}。'
-    unmapped = todo_coord.unmapped_ws_claims(con)
+    unmapped = todo_coord.unmapped_ws_claims(con, ws_root)
     if unmapped:
         ids = '、'.join(unmapped[:_UNMAPPED_SHOW]) + ('…' if len(unmapped) > _UNMAPPED_SHOW else '')
         text += (f'\n另有 {len(unmapped)} 條 ws: 認領對不到 session（{ids}）：上列 session 可能正在做其中某條，'
