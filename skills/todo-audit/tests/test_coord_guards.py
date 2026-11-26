@@ -95,9 +95,21 @@ class TestAskGuard(unittest.TestCase):
         self.assertIsNone(g.ask_guard('impl', woke_by='peer', window=None))
 
     def test_only_impl_role_denied_when_peer_woke(self):
-        # #11（改進計劃，直屬 Cast）、#2（一般）、未登記角色被 peer 叫醒時仍可問 Cast
-        for role in ('improve', 'research', None):
+        # #2（一般）、研究、未登記角色被 peer 叫醒時仍可問 Cast
+        for role in ('research', None):
             self.assertIsNone(g.ask_guard(role, woke_by='peer', window='demo #13'), role)
+
+    def test_improve_is_denied_like_window(self):
+        # 2026-11-26 Cast 核准（#11/#13 效率診斷）：#11 帶 castpower run 時 19 次提問合計 1504 分鐘，
+        # 期間 worker 回報與窗口裁示全部排隊（D-243 晚 211.8 分鐘送達）
+        for woke_by in ('user', 'peer', None):
+            out = g.ask_guard('improve', woke_by=woke_by, window='demo #13')
+            self.assertEqual(out['permissionDecision'], 'deny', woke_by)
+            r = out['permissionDecisionReason']
+            self.assertIn('照建議執行', r)
+            self.assertIn('派工方依建議裁示，Cast 可推翻', r)
+            self.assertNotIn('窗口', r, '裁決紀錄的主詞不得寫成窗口')
+            self.assertIn('純文字', r)
 
     def test_window_is_denied(self):
         out = g.ask_guard('window')
@@ -253,10 +265,12 @@ class TestHooksEndToEnd(unittest.TestCase):
         con = todo_store.connect(audit / 'demo.sqlite')
         todo_coord.role_set(con, 'demo #13', 'window')
         todo_coord.role_set(con, 'demo #1', 'impl')
+        todo_coord.role_set(con, 'demo #11', 'improve')
         con.close()
         sess = self.home / '.claude' / 'sessions'
         sess.mkdir()
-        for sid, name in (('sid-win', 'demo #13｜窗口'), ('sid-imp', 'demo #1｜實作')):
+        for sid, name in (('sid-win', 'demo #13｜窗口'), ('sid-imp', 'demo #1｜實作'),
+                          ('sid-impr', 'demo #11｜改進計劃')):
             (sess / f'{sid}.json').write_text(json.dumps(
                 {'pid': os.getpid(), 'sessionId': sid, 'name': name, 'cwd': str(self.proj)}))
         self.env = {'HOME': str(self.home), 'PATH': os.environ.get('PATH', '/usr/bin:/bin')}
@@ -272,6 +286,12 @@ class TestHooksEndToEnd(unittest.TestCase):
         out = self._run('ask-window-guard.sh', {'session_id': 'sid-win',
                         'tool_input': {'questions': [{'question': '選哪個？', 'header': 'x'}]}})
         self.assertEqual(out['permissionDecision'], 'deny')
+
+    def test_ask_guard_denies_improve_even_when_cast_typed(self):
+        out = self._run('ask-window-guard.sh', {'session_id': 'sid-impr',
+                        'tool_input': {'questions': [{'question': '選哪個？', 'header': 'x'}]}})
+        self.assertEqual(out['permissionDecision'], 'deny')
+        self.assertIn('【派工方禁用阻塞提問】', out['permissionDecisionReason'])
 
     def test_ask_guard_denies_impl_woken_by_peer(self):
         t = self.proj / 'peer.jsonl'

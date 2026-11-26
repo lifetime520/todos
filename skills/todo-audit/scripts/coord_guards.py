@@ -7,6 +7,8 @@ b78b35ae-0016-4f7c-9ac4-430642a4bde4/report.md），Cast 核准的改進 1～3�
 2. （已撤）context 輪替提醒：2026-11-18 Cast 裁示撤掉，窗口一直請 Cast /clear。
 3. 歸屬／記帳／資金費題先讀既有文件，審查 prompt 不得鎖定前提
    （S9b 被否決 5 輪；共審 prompt 寫「不要建議推翻」使審查者無從挑戰陷阱公式）。
+2026-11-26 #11／#13 效率診斷（報告 ~/.superpowers/diagnosing-superpowers/tb11-tb13-20261126/report.md）：
+第 1 條擴及改進計劃（castpower 派工方）。
 """
 import os
 import re
@@ -77,16 +79,21 @@ def _prompt_source(rec):
 def ask_guard(role, woke_by=None, window=None):
     """回傳 PreToolUse 的 hookSpecificOutput 片段（deny）或 None。
     - 窗口：一律擋下（協定第 8、12 條）。
+    - 改進計劃（castpower 派工方）：一律擋下（2026-11-26 Cast 核准，#11 實測 19 次合計 1504 分鐘，
+      期間 worker 回報與窗口裁示全部排隊）。
     - 實作 session 這一輪是被 peer 叫醒的：擋下，改問窗口（2026-11-18 #4 接 #13 派工後直接問 Cast）。
       Cast 親自在該 session 打字下指令時放行（協定第 2 條例外）。"""
-    if role == 'window':
+    if role in ('window', 'improve'):
+        who, seen, basis = (('窗口', '#13 實測 17 次合計 3302 分鐘', '協定第 12 條，2026-11-18')
+                            if role == 'window' else
+                            ('派工方', '#11 實測 19 次合計 1504 分鐘', '2026-11-26 Cast 核准'))
         return {
             'permissionDecision': 'deny',
             'permissionDecisionReason': (
-                '【窗口禁用阻塞提問】AskUserQuestion 會讓窗口停擺、peer 全部排隊'
-                '（#13 實測 17 次合計 3302 分鐘）。'
-                '先判斷要不要問（協定第 12 條，2026-11-18）：你已有明確建議時，直接照建議執行，'
-                '用 todo_cli decision add 記錄並註明「窗口依建議裁示，Cast 可推翻」，在回報裡告知 Cast 即可。'
+                f'【{who}禁用阻塞提問】AskUserQuestion 會讓{who}停擺、peer 與 worker 回報全部排隊'
+                f'（{seen}）。'
+                f'先判斷要不要問（{basis}）：你已有明確建議時，直接照建議執行，'
+                f'用 todo_cli decision add 記錄並註明「{who}依建議裁示，Cast 可推翻」，在回報裡告知 Cast 即可。'
                 '只有拿不定主意，或動到真實資金／下單且難以挽回時，才用純文字列出 2～3 個選項與建議問 Cast，'
                 '然後結束回合，等候期間照常處理 peer 訊息。'),
         }
