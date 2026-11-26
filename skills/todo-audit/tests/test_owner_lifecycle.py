@@ -277,33 +277,48 @@ class TestStaleClaims(_DB):
         self.assertIn(f'孤兒 1 條（工作區已不存在）：{s2}', line)
         self.assertIn(f'停滯 1 條（7 天無活動）：{s1}', line)
 
-    def test_window_reminder_throttled_24h(self):
+    def _suspect(self, now, record=True):
+        """提醒函式只回傳文案與待記 key；送出後由 hook 記時，這裡模擬送出成功。"""
         import coord_guards
+        r = coord_guards.suspect_claims_reminder(self.con, now=now, ws_root=self.ws)
+        if r is None:
+            return None
+        if record:
+            coord_guards.mark_reminded(self.con, r.marks)
+        return r.text
+
+    def test_window_reminder_throttled_24h(self):
         self._claim_old('殘留', 'tradingbot #3')
         t0 = datetime(2026, 11, 18, 22, 0, 0)
-        self.assertIn('停滯 1 條', coord_guards.suspect_claims_reminder(self.con, now=t0, ws_root=self.ws))
-        self.assertIsNone(coord_guards.suspect_claims_reminder(
-            self.con, now=t0 + timedelta(hours=23), ws_root=self.ws))
-        self.assertIsNotNone(coord_guards.suspect_claims_reminder(
-            self.con, now=t0 + timedelta(hours=25), ws_root=self.ws))
+        self.assertIn('停滯 1 條', self._suspect(t0))
+        self.assertIsNone(self._suspect(t0 + timedelta(hours=23)))
+        self.assertIsNotNone(self._suspect(t0 + timedelta(hours=25)))
 
     def test_window_reminder_skips_scan_inside_throttle(self):
         """審查發現：節流放在掃描之後，窗口每次被喚醒都白跑一次 git 掃描。"""
-        import coord_guards
         self._claim_old('殘留', 'tradingbot #3')
         t0 = datetime(2026, 11, 18, 22, 0, 0)
-        coord_guards.suspect_claims_reminder(self.con, now=t0, ws_root=self.ws)
+        self._suspect(t0)
         orig, calls = todo_coord.suspect_claims_line, []
         todo_coord.suspect_claims_line = lambda *a, **k: calls.append(1)
         try:
-            coord_guards.suspect_claims_reminder(self.con, now=t0 + timedelta(hours=1), ws_root=self.ws)
+            self._suspect(t0 + timedelta(hours=1))
         finally:
             todo_coord.suspect_claims_line = orig
         self.assertEqual(calls, [])
 
+    def test_window_reminder_itself_writes_nothing(self):
+        """審查發現：函式內就記時並 commit，hook 送出前被 timeout 殺掉會吞掉 24 小時的提醒。"""
+        self._claim_old('殘留', 'tradingbot #3')
+        t0 = datetime(2026, 11, 18, 22, 0, 0)
+        self.assertIsNotNone(self._suspect(t0, record=False))
+        self.assertFalse(self.con.in_transaction)
+        self.assertIsNone(self.con.execute(
+            "SELECT v FROM doc_meta WHERE project='_coord' AND k='suspect_claims_notified_at'").fetchone())
+        self.assertIsNotNone(self._suspect(t0 + timedelta(hours=1)))  # 沒記時 → 照樣提醒
+
     def test_window_reminder_none_when_clean(self):
-        import coord_guards
-        self.assertIsNone(coord_guards.suspect_claims_reminder(self.con, ws_root=self.ws))
+        self.assertIsNone(self._suspect(None))
 
 
 class TestOwnerPrune(_DB):

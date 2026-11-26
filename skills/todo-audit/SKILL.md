@@ -47,7 +47,18 @@ python3 $T edit <T-NNN> --spec "docs/specs/xxx.md" --memory ".claude/memory/xxx.
 python3 $T edit <T-NNN> --section urgent            # 人工搬章節；合法值 urgent/decision/normal/later
 
 python3 $T audit          # 轉呼下面的 todo_audit.py
+
+# Cast 裁決紀錄（多 session 協作）
+python3 $T decision list [關鍵字] [--all]           # --all 含已被取代的
+python3 $T decision add --topic "…" --quote "Cast 原文" [--summary "…"] \
+    [--supersedes D-NNN [--verified "查了什麼"]]
 ```
+
+**推翻剛做的裁決要附查證依據**：`--supersedes` 指向的裁決建立未滿 15 分鐘時，必須帶
+`--verified "查了什麼"`（例：查了 tester 佇列哪一筆、讀了哪個檔、Cast 哪句原文），否則
+exit 2、整筆不寫；依據會寫進紀錄，`decision list` 以「查證：」列出。為什麼：28 次推翻中
+14 次發生在原裁決 15 分鐘內，T-1106 推翻 9 次、歷時 16.5 小時，起因都是轉述前沒查證。
+建立超過 15 分鐘的裁決照常推翻，`--verified` 選填。
 
 ### `edit --section`：為什麼需要這個指令
 

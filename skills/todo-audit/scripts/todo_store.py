@@ -51,6 +51,9 @@ MIGRATIONS = [
     "ALTER TABLE todo ADD COLUMN progress INT",
     "ALTER TABLE todo ADD COLUMN spec_path TEXT",
     "ALTER TABLE todo ADD COLUMN memory_ref TEXT",
+    # 裁決的查證依據（A2，2026-11-26）：推翻建立未滿 15 分鐘的裁決時必填，見
+    # todo_coord.decision_add。表本身由 BASE_SCHEMA 建立，所以這裡一定排在建表之後。
+    "ALTER TABLE coord_decision ADD COLUMN verified TEXT",
 ]
 
 # 完整 schema。前六張表與 todo_audit.py 的 SCHEMA 定義相同（IF NOT EXISTS，

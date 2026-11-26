@@ -428,7 +428,30 @@ def resolve_target(to, sessions_dir=None):
 # ---------------------------------------------------------------- 裁決
 
 _DEC_KEYS = ('id', 'decided_at', 'topic', 'cast_quote', 'summary',
-             'supersedes', 'asked_by', 'status')
+             'supersedes', 'asked_by', 'status', 'verified')
+
+# 快速推翻守衛（A2，2026-11-26）：28 次推翻中 14 次發生在原裁決 15 分鐘內；T-1106 推翻 9 次、
+# 歷時 16.5 小時，起因是轉述前沒查證（tb11-tb13-20261126 報告損失 5）。推翻這麼新的裁決，
+# 必須寫下這次查了什麼，逼自己先查證、也讓下一個讀紀錄的人知道依據。
+QUICK_SUPERSEDE_MIN = 15
+
+
+class SupersedeTooSoon(ValueError):
+    def __init__(self, old_id, age_min):
+        self.old_id, self.age_min = old_id, age_min
+        super().__init__(
+            f'{old_id} 建立才 {age_min} 分鐘就要推翻（未滿 {QUICK_SUPERSEDE_MIN} 分鐘）。'
+            f'快速推翻多半是轉述前沒查證：28 次推翻中 14 次在 {QUICK_SUPERSEDE_MIN} 分鐘內，'
+            'T-1106 推翻 9 次、歷時 16.5 小時。先查證前提（tester 佇列、程式碼、Cast 原文），'
+            '再用 --verified "查了什麼" 寫下依據重送。')
+
+
+def _age_min(old_at, new_at):
+    """兩個裁決時間相差的分鐘數（可為負）；解析不了回 None —— 無從判斷就不擋。"""
+    try:
+        return (datetime.fromisoformat(new_at) - datetime.fromisoformat(old_at)).total_seconds() / 60
+    except (TypeError, ValueError):
+        return None
 
 
 def _next_decision_id(con):
@@ -438,9 +461,13 @@ def _next_decision_id(con):
 
 
 def decision_add(con, topic, quote, summary=None, supersedes=None,
-                 asked_by=None, decided_at=None, id=None):
+                 asked_by=None, decided_at=None, id=None, verified=None):
     """新增一條裁決；supersedes 指定的舊條同一交易內改成 superseded。
-    舊條不存在就整筆拒絕 —— 寫進一條「取代了不存在的東西」的裁決，比沒寫更糟。"""
+    舊條不存在就整筆拒絕 —— 寫進一條「取代了不存在的東西」的裁決，比沒寫更糟。
+    舊條的 decided_at 距這條不到 QUICK_SUPERSEDE_MIN 分鐘、又沒帶 verified（查證依據）時
+    拋 SupersedeTooSoon，整筆不寫。以兩條裁決的時間差判斷（--at 補登歷史時也成立）。"""
+    verified = (verified or '').strip() or None
+    decided_at = decided_at or _now()
     # 取號、取代、寫入放在同一個 IMMEDIATE 交易：兩個 session 同時寫時，
     # 後到者等鎖，不會撞號，也不會把同一條舊裁決取代兩次（兩條互相衝突的
     # 裁決同時 active 正是協定要消除的事）。
@@ -449,15 +476,19 @@ def decision_add(con, topic, quote, summary=None, supersedes=None,
     try:
         did = id or _next_decision_id(con)
         if supersedes:
-            n = con.execute("UPDATE coord_decision SET status='superseded'"
-                            " WHERE id=? AND status='active'", (supersedes,)).rowcount
-            if n != 1:
+            row = con.execute("SELECT decided_at FROM coord_decision WHERE id=? AND status='active'",
+                              (supersedes,)).fetchone()
+            if not row:
                 raise ValueError(f'要取代的裁決不存在或已被取代：{supersedes}')
+            age = _age_min(row[0], decided_at)
+            if age is not None and age < QUICK_SUPERSEDE_MIN and not verified:
+                raise SupersedeTooSoon(supersedes, max(0, int(age)))
+            con.execute("UPDATE coord_decision SET status='superseded' WHERE id=?", (supersedes,))
         con.execute(
             'INSERT INTO coord_decision(id, decided_at, topic, cast_quote, summary,'
-            " supersedes, asked_by, status) VALUES(?,?,?,?,?,?,?,'active')",
-            (did, decided_at or _now(), topic.strip(), quote, summary,
-             supersedes, asked_by))
+            " supersedes, asked_by, status, verified) VALUES(?,?,?,?,?,?,?,'active',?)",
+            (did, decided_at, topic.strip(), quote, summary,
+             supersedes, asked_by, verified))
         con.commit()
     except BaseException:
         con.rollback()
@@ -503,8 +534,19 @@ def decision_match(con, text, limit=3):
 
 # ---------------------------------------------------------------- session 與看板
 
-def _alive(pid):
-    return Path(f'/proc/{pid}').exists()
+def _alive(pid, proc_start=None):
+    """pid 還在，而且（有 procStart 時）仍是同一個程序。Claude Code 寫入的 procStart
+    就是 /proc/<pid>/stat 第 22 欄（開機後的啟動 tick，2026-11-26 實測 8 個 session 全數相符）；
+    session 結束後檔案若沒清掉、pid 又被別的程序拿走，光看 /proc/<pid> 會誤判成還活著。
+    讀不到 stat 時退回只看 /proc/<pid>（維持舊行為，不因讀取失敗把活 session 判死）。"""
+    if not Path(f'/proc/{pid}').exists():
+        return False
+    if proc_start is None:
+        return True
+    try:
+        return Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()[19] == str(proc_start)
+    except (OSError, IndexError):
+        return True
 
 
 def _in_project(cwd, project_path):
@@ -523,7 +565,7 @@ def live_sessions(sessions_dir=None, project_path=None):
             d = json.loads(f.read_text())
         except (OSError, ValueError):
             continue
-        if (isinstance(d.get('pid'), int) and _alive(d['pid'])
+        if (isinstance(d.get('pid'), int) and _alive(d['pid'], d.get('procStart'))
                 and _in_project(d.get('cwd'), project_path)):
             out.append(d)
     return out
@@ -605,3 +647,68 @@ def board_text(con, sessions_dir=None, max_chars=600):
     if len(text) > max_chars:
         text = text[:max_chars - 1] + '…'
     return text
+
+
+# ---------------------------------------------------------------- 閒置產能（A1，2026-11-26）
+
+# #13 讓 3 個實作 session 同時待命 14.8 小時、#1 閒置 33.5 小時（tb11-tb13-20261126 報告損失 3）。
+# 窗口被喚醒時提醒排工；這裡只負責判斷，節流與文案在 coord_guards.idle_impl_reminder。
+IDLE_IMPL_MIN = 30
+
+
+def _doing_and_owned(con):
+    """(doing 待辦 {編號: 認領者}, 有效 owner 紀錄 [(擁有者, {編號})])。"""
+    doing = {sid: by for sid, by in con.execute(
+        "SELECT short_id, status_by FROM todo WHERE status='doing' AND short_id IS NOT NULL")}
+    owned = [(o['owner'], set(_ID_RE.findall(o['todo_ids'] or '')))
+             for o in owner_list(con, include_expired=False)]
+    return doing, owned
+
+
+def _doing_holders(con):
+    """登記了 doing 待辦的 session 短名：認領者就是 session 名稱，或題目擁有者紀錄的
+    待辦編號中有 doing 的。ws:<名稱> 認領只記工作區、不記 session，沒 owner set 就對不回來
+    （見 unmapped_ws_claims）。"""
+    doing, owned = _doing_and_owned(con)
+    holders = {short_name(by) for by in doing.values() if by and not by.startswith('ws:')}
+    holders |= {owner for owner, ids in owned if ids & doing.keys()}
+    return holders
+
+
+def unmapped_ws_claims(con):
+    """認領者是 ws:<名稱>、又沒有任何有效 owner 紀錄涵蓋的 doing 待辦編號（排序後）。
+    這些條目在做，但查不出是哪個 session 在做：閒置判定只能說「未登記」，不能說「沒有」。
+    2026-11-26 tradingbot 實況：8 條 doing 認領者全是 ws:，owner 紀錄一條都對不上。"""
+    doing, owned = _doing_and_owned(con)
+    covered = set().union(*(ids for _, ids in owned)) if owned else set()
+    return sorted((sid for sid, by in doing.items() if (by or '').startswith('ws:') and sid not in covered),
+                  key=lambda x: int(x[2:]))
+
+
+def idle_impl_sessions(con, sessions_dir=None, now=None, idle_min=IDLE_IMPL_MIN):
+    """role=impl、status=idle 已超過 idle_min 分鐘、未登記 doing 待辦的存活 session
+    （登記＝認領者是它的名稱，或 owner 紀錄的編號中有 doing；ws: 認領對不回 session，不算）。
+    status 由 Claude Code 寫入 ~/.claude/sessions/<pid>.json：busy＝回合進行中（含 subagent）、
+    waiting＝等權限或輸入、idle＝回合結束、shell＝回合結束但背景 bash 仍在跑（多半是等 tester
+    的輪詢，不算閒置）。statusUpdatedAt 只在寫入 status 時更新（毫秒 epoch），
+    即「進入目前狀態的時間」；缺這個欄位無從判斷，不列入。回傳依閒置時間長到短排序。"""
+    now = now or datetime.now()
+    holders = None
+    out = []
+    for s in live_sessions(sessions_dir, project_path_of(con)):
+        if s.get('status') != 'idle' or not isinstance(s.get('statusUpdatedAt'), (int, float)):
+            continue
+        name = short_name(s.get('name'))
+        r = role_get(con, name) if name else None
+        if not r or r['role'] != 'impl':
+            continue
+        mins = int((now - datetime.fromtimestamp(s['statusUpdatedAt'] / 1000)).total_seconds() // 60)
+        if mins < idle_min:
+            continue
+        if holders is None:
+            holders = _doing_holders(con)
+        if name in holders:
+            continue
+        out.append({'name': name, 'title': s.get('name'), 'idle_min': mins})
+    out.sort(key=lambda x: -x['idle_min'])
+    return out

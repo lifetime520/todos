@@ -78,7 +78,7 @@ skills/todo-audit/
     todo_store.py    sqlite 儲存層、無損解析、短 ID 配發
     todo_audit.py    錨點抽取與取證比對
     migrate_md_to_db.py   舊版 markdown → sqlite 一次性遷移
-  tests/             340 個 unittest
+  tests/             570 個 unittest
 
 docs/
   TODO-SYSTEM.md     完整操作手冊：格式規範、三態語意、指令速查
@@ -114,7 +114,7 @@ ln -sfn "$REPO/docs/TODO-SYSTEM.md" ~/.claude/docs/TODO-SYSTEM.md
 | `Stop` | `bash ~/.claude/hooks/todo-reminder.sh` |
 | `PreToolUse`（Read\|Grep\|Glob\|Bash） | `bash ~/.claude/hooks/todo-guard.sh` |
 | `Stop` | `bash ~/.claude/hooks/stop-guards.sh`（長壽子程序盤點；D-047。未來式檢查 2026-11-18 撤掉） |
-| `UserPromptSubmit` | `bash ~/.claude/hooks/window-inbox.sh`（窗口收件匣注入；D-048） |
+| `UserPromptSubmit` | `bash ~/.claude/hooks/window-inbox.sh`（窗口收件匣注入；D-048。另含可疑認領、閒置實作 session 提醒） |
 | `PreToolUse`（AskUserQuestion） | `bash ~/.claude/hooks/ask-window-guard.sh` |
 | `PreToolUse`（Agent\|SendMessage） | `bash ~/.claude/hooks/design-docs-guard.sh` |
 | `PreToolUse`（SendMessage） | `bash ~/.claude/hooks/peer-message-guard.sh`（送窗口要帶標籤；D-048） |

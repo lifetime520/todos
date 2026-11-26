@@ -74,6 +74,10 @@ class TestOwner(_DB):
         self.assertFalse(todo_coord.owner_rm(self.con, 'a'))
 
 
+# 推翻測試的舊裁決放在很久以前：建立未滿 15 分鐘就推翻要附查證依據（A2，見 test_decision_guard）
+OLD = '2026-01-01T00:00:00'
+
+
 class TestDecision(_DB):
     def test_ids_increment(self):
         a = todo_coord.decision_add(self.con, topic='t', quote='q1')
@@ -81,7 +85,7 @@ class TestDecision(_DB):
         self.assertEqual((a, b), ('D-001', 'D-002'))
 
     def test_supersede_marks_old_and_hides_from_active(self):
-        todo_coord.decision_add(self.con, topic='資金費', quote='自算')
+        todo_coord.decision_add(self.con, topic='資金費', quote='自算', decided_at=OLD)
         todo_coord.decision_add(self.con, topic='資金費', quote='只歸 key', supersedes='D-001')
         active = todo_coord.decision_list(self.con, topic='資金費')
         self.assertEqual([d['id'] for d in active], ['D-002'])
@@ -95,7 +99,7 @@ class TestDecision(_DB):
         self.assertEqual(todo_coord.decision_list(self.con, include_all=True), [])
 
     def test_cannot_supersede_already_superseded(self):
-        todo_coord.decision_add(self.con, topic='t', quote='a')
+        todo_coord.decision_add(self.con, topic='t', quote='a', decided_at=OLD)
         todo_coord.decision_add(self.con, topic='t', quote='b', supersedes='D-001')
         with self.assertRaises(ValueError):
             todo_coord.decision_add(self.con, topic='t', quote='c', supersedes='D-001')
@@ -103,7 +107,7 @@ class TestDecision(_DB):
         self.assertEqual(active, ['D-002'])
 
     def test_superseded_not_matched(self):
-        todo_coord.decision_add(self.con, topic='資金費歸屬', quote='資金費自算')
+        todo_coord.decision_add(self.con, topic='資金費歸屬', quote='資金費自算', decided_at=OLD)
         todo_coord.decision_add(self.con, topic='資金費歸屬', quote='資金費只歸 key', supersedes='D-001')
         self.assertEqual([d['id'] for d in todo_coord.decision_match(self.con, '資金費歸屬怎麼算')], ['D-002'])
 

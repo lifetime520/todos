@@ -605,16 +605,26 @@ def cmd_inbox(con, args):
     return 0
 
 
+_DECISION_ADD_USAGE = ('decision add --topic … --quote …（Cast 原文） [--summary …]'
+                       ' [--supersedes D-NNN [--verified "查了什麼"]]'
+                       f'（推翻建立未滿 {todo_coord.QUICK_SUPERSEDE_MIN} 分鐘的裁決時 --verified 必填）')
+
+
 def cmd_decision(con, args):
     if args.action == 'add':
         if not args.topic or not args.quote:
-            print('用法：decision add --topic … --quote …（Cast 原文）', file=sys.stderr)
+            print(f'用法：{_DECISION_ADD_USAGE}', file=sys.stderr)
             return 2
         try:
             did = todo_coord.decision_add(con, args.topic, args.quote, summary=args.summary,
                                           supersedes=args.supersedes,
                                           asked_by=args.asked_by or _me(args),
-                                          decided_at=args.at, id=args.id)
+                                          decided_at=args.at, id=args.id,
+                                          verified=args.verified)
+        except todo_coord.SupersedeTooSoon as e:
+            print(f'❌ {e}', file=sys.stderr)
+            print(f'用法：{_DECISION_ADD_USAGE}', file=sys.stderr)
+            return 2
         except (ValueError, sqlite3.IntegrityError) as e:
             print(f'❌ {e}', file=sys.stderr)
             return 2
@@ -633,6 +643,8 @@ def cmd_decision(con, args):
             print(f'    摘要：{d["summary"]}')
         if d['supersedes']:
             print(f'    取代：{d["supersedes"]}')
+        if d['verified']:
+            print(f'    查證：{d["verified"]}')
     return 0
 
 
@@ -960,7 +972,9 @@ def main():
     p.add_argument('--topic')
     p.add_argument('--quote', help='Cast 原文（必填）')
     p.add_argument('--summary')
-    p.add_argument('--supersedes')
+    p.add_argument('--supersedes', help='被取代的裁決編號 D-NNN')
+    p.add_argument('--verified', help='查證依據（查了什麼）；推翻建立未滿 '
+                   f'{todo_coord.QUICK_SUPERSEDE_MIN} 分鐘的裁決時必填，會寫進紀錄')
     p.add_argument('--asked-by')
     p.add_argument('--at', help='裁決時間（預設現在）')
     p.add_argument('--id', help='指定編號（遷移用）')

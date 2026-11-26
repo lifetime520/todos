@@ -12,6 +12,7 @@ b78b35ae-0016-4f7c-9ac4-430642a4bde4/report.md），Cast 核准的改進 1～3�
 """
 import os
 import re
+from typing import NamedTuple
 
 DESIGN_KEYWORDS = re.compile(
     r'歸屬|記帳|帳本|對帳|資金費|淨倉|拆帳|attribution|funding', re.I)  # 不含 ledger：castpower 的 run 紀錄也叫 ledger
@@ -187,6 +188,27 @@ def inbox_inject_text(items):
     return '\n'.join(lines)
 
 
+# ---------------------------------------------------------------- 窗口喚醒提醒的共用介面
+
+# 提醒函式只回傳「文案 + 待記的節流 key」，不寫 DB；節流時間由 hook 在 print(flush) 之後
+# 與 inbox_mark_read 一起寫入、一起 commit。審查發現：原本函式內就記時並 commit，hook 之後才
+# print —— Pi5 高負載下在 commit 之後、print 之前被外層 timeout 殺掉，就會吞掉一次提醒
+# （閒置 2 小時、可疑認領 24 小時）；鬧鐘若落在寫入與 commit 之間，未提交的寫入還會被後面
+# inbox_mark_read 的 commit 帶進去。先送出再記時：中途被殺頂多重複提醒一次，不會遺失。
+class Reminder(NamedTuple):
+    text: str
+    marks: tuple  # ((doc_meta.k, v), ...)，project 固定為 '_coord'
+
+
+def mark_reminded(con, marks, commit=True):
+    """把送出成功的提醒記為已提醒（節流起點）。hook 用 commit=False 與 inbox_mark_read 同一筆提交。"""
+    if marks:
+        con.executemany('INSERT OR REPLACE INTO doc_meta VALUES(?,?,?)',
+                        [('_coord', k, v) for k, v in marks])
+    if commit:
+        con.commit()
+
+
 # ---------------------------------------------------------------- 可疑認領提醒（D-086）
 
 # 看板只在 SessionStart 注入，窗口一跑好幾天，看不到新冒出來的停滯認領；改在窗口被喚醒時
@@ -207,7 +229,49 @@ def suspect_claims_reminder(con, now=None, ws_root=None):
     line = todo_coord.suspect_claims_line(con, ws_root)
     if not line:
         return None
-    con.execute('INSERT OR REPLACE INTO doc_meta VALUES(?,?,?)', (*_SUSPECT_META, now.strftime(fmt)))
-    con.commit()
-    return (line + f'\n窗口請逐條處置（每 {SUSPECT_REMIND_HOURS} 小時提醒一次）：沒人在做就釋放成 pending；'
-            '驗收依賴的環境已不存在就重評驗收條件，不要無限期等待。')
+    return Reminder(
+        line + f'\n窗口請逐條處置（每 {SUSPECT_REMIND_HOURS} 小時提醒一次）：沒人在做就釋放成 pending；'
+        '驗收依賴的環境已不存在就重評驗收條件，不要無限期等待。',
+        ((_SUSPECT_META[1], now.strftime(fmt)),))
+
+
+# ---------------------------------------------------------------- 閒置產能提醒（A1，2026-11-26）
+
+# 2026-11-26 #11／#13 效率診斷損失 3：#13 收到交付後沒排下一件，3 個實作 session 同時待命
+# 14.8 小時、#1 閒置 33.5 小時。窗口被喚醒時提醒排工；同一個 session 每 IDLE_REMIND_HOURS
+# 小時最多提醒一次（和可疑認領的 24 小時節流分開：閒置是當天的產能，24 小時太慢）。
+IDLE_REMIND_HOURS = 2
+_IDLE_META_PREFIX = 'idle_impl_notified_at:'
+_UNMAPPED_SHOW = 8
+
+
+def _fmt_idle(mins):
+    return f'{mins} 分鐘' if mins < 60 else f'{mins / 60:.1f} 小時'
+
+
+def idle_impl_reminder(con, now=None, sessions_dir=None):
+    import todo_coord
+    from datetime import datetime, timedelta
+    now = now or datetime.now()
+    fmt = '%Y-%m-%dT%H:%M:%S'
+    idle = todo_coord.idle_impl_sessions(con, sessions_dir, now=now)
+    if not idle:
+        return None
+    cutoff = (now - timedelta(hours=IDLE_REMIND_HOURS)).strftime(fmt)
+    last = dict(con.execute('SELECT k, v FROM doc_meta WHERE project=? AND k LIKE ?',
+                            ('_coord', _IDLE_META_PREFIX + '%')).fetchall())
+    due = [r for r in idle if (last.get(_IDLE_META_PREFIX + r['name']) or '') <= cutoff]
+    if not due:
+        return None
+    who = '、'.join(f'{r["name"]} 閒置 {_fmt_idle(r["idle_min"])}' for r in due)
+    # 「未登記」而非「名下沒有」：ws:<名稱> 認領只記工作區、不記 session（.session-ws 由
+    # tradingbot 的 session-ws.sh 寫，不在本 repo），沒 owner set 就對不回 session。
+    text = f'⚠ 閒置產能：未登記 doing 的實作 session——{who}。'
+    unmapped = todo_coord.unmapped_ws_claims(con)
+    if unmapped:
+        ids = '、'.join(unmapped[:_UNMAPPED_SHOW]) + ('…' if len(unmapped) > _UNMAPPED_SHOW else '')
+        text += (f'\n另有 {len(unmapped)} 條 ws: 認領對不到 session（{ids}）：上列 session 可能正在做其中某條，'
+                 '先問清楚再派；對上了用 todo_cli.py owner set 登記，下次就不會列入。')
+    text += ('\n窗口請排工：從待辦清單挑下一件派出（派工時 todo_cli.py owner set 登記擁有者），'
+             f'沒有可派的就回覆 Cast 說明（同一 session 每 {IDLE_REMIND_HOURS} 小時提醒一次）。')
+    return Reminder(text, tuple((_IDLE_META_PREFIX + r['name'], now.strftime(fmt)) for r in due))
